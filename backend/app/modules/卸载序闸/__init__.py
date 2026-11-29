@@ -82,8 +82,18 @@ def _行(r) -> dict | None:
 
 
 def 确保表(c) -> None:
-    c.executescript(建表)
-    c.executescript(拒单账建表)
+    """幂等建表：表齐备时零 DDL。executescript 会隐式提交，事务进行中
+    （含 savepoint）调用不得破坏调用方事务，故先查 sqlite_master。"""
+    有 = c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='挂载边'"
+    ).fetchone()
+    if 有 is None:
+        c.executescript(建表)
+    有拒 = c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='序闸拒单账'"
+    ).fetchone()
+    if 有拒 is None:
+        c.executescript(拒单账建表)
 
 
 def _取(c, 挂载号: str):
@@ -295,7 +305,7 @@ CREATE TABLE IF NOT EXISTS 序闸拒单账 (
 
 
 def _记录拒单(c, 挂载号: str, 次序: str, 层级: str, 下层: list[str], 文案: str) -> None:
-    c.executescript(拒单账建表)
+    确保表(c)
     c.execute(
         """INSERT INTO 序闸拒单账(挂载号,次序,层级,下层号,文案,记录时)
            VALUES (?,?,?,?,?,?)""",
@@ -304,15 +314,35 @@ def _记录拒单(c, 挂载号: str, 次序: str, 层级: str, 下层: list[str]
 
 
 def 记录拒单(c, 挂载号: str, 次序: str, e: "序闸拒单") -> None:
-    """把一次拒单落账（供路由在预裁决阶段调用）。"""
+    """把一次拒单落账（供路由在预裁决阶段调用）。
+
+    硬约束〔24〕：拒父（上层/撞车）对外落字的同笔事务内，把子序闸账钉在
+    唯一写入口；错码类拒单（账缺失）不再补写，避免缺口双写破不变量。
+    """
+    from app.modules import 子序闸账
     层级 = "上层" if e.载荷.get("下层挂载号") else ("撞车" if e.载荷.get("撞车号") else "")
     下层 = e.载荷.get("下层挂载号") or e.载荷.get("撞车号") or []
-    _记录拒单(c, 挂载号, 次序, 层级, 下层, e.文案)
-    c.commit()
+    try:
+        with c:
+            _记录拒单(c, 挂载号, 次序, 层级, 下层, e.文案)
+            if e.载荷.get("错码") != 子序闸账.错码 and 下层:
+                裁决态 = 子序闸账.裁决拒整批 if 层级 == "撞车" else 子序闸账.裁决拒上层
+                子序闸账.登记证明(
+                    c,
+                    父挂载号=挂载号,
+                    子号列表=下层,
+                    裁决态=裁决态,
+                    载荷={"次序": 次序, "拒文案": e.文案},
+                )
+    except 序闸拒单:
+        raise
+    except Exception as exc:  # 半截账：回滚到裁决前水位，失败闭
+        c.rollback()
+        raise 序闸拒单(500, f"子序闸账登记失败，裁决撤回：{exc}") from exc
 
 
 def 拒单列表(c, 限: int = 50) -> list[dict]:
-    c.executescript(拒单账建表)
+    确保表(c)
     rows = c.execute(
         "SELECT * FROM 序闸拒单账 ORDER BY 序号 DESC LIMIT ?", (限,)
     ).fetchall()
@@ -454,10 +484,26 @@ def _执行计划(c, 计划: dict) -> dict:
     
     原因 = 计划.get("原因") or 计划.get("文案") or "order-parent-first：上层已卸"
     悬空 = sorted(计划["悬空"])
-    c.execute("UPDATE 挂载账 SET 状态='已卸', 卸载时=? WHERE 挂载号=?", (now, 挂载号))
-    for 子号 in 悬空:
-        父号 = _下层的直接父(c, 子号) or 挂载号
-        _落悬空(c, 父号, 子号, 原因)
+    from app.modules import 子序闸账
+    # 父先卸对外落字：子序闸账与状态翻转同票（savepoint），登记失败回滚到水位
+    c.execute("SAVEPOINT 子序闸账同票")
+    try:
+        c.execute("UPDATE 挂载账 SET 状态='已卸', 卸载时=? WHERE 挂载号=?", (now, 挂载号))
+        for 子号 in 悬空:
+            父号 = _下层的直接父(c, 子号) or 挂载号
+            _落悬空(c, 父号, 子号, 原因)
+        子序闸账.登记证明(
+            c,
+            父挂载号=挂载号,
+            子号列表=悬空,
+            裁决态=子序闸账.裁决父先卸,
+            载荷={"次序": 计划.get("次序", 父先), "原因": 原因},
+        )
+    except Exception as exc:
+        c.execute("ROLLBACK TO SAVEPOINT 子序闸账同票")
+        c.execute("RELEASE SAVEPOINT 子序闸账同票")
+        raise 序闸拒单(500, f"子序闸账登记失败，裁决撤回：{exc}") from exc
+    c.execute("RELEASE SAVEPOINT 子序闸账同票")
     return {
         "挂载号": 挂载号,
         "状态": "已卸",
@@ -467,25 +513,66 @@ def _执行计划(c, 计划: dict) -> dict:
     }
 
 
+def _拒若自占忙点(c, 挂载号: str) -> None:
+    """仅当该挂载自身有占用忙点才拒；不做继承，不参与父子顺序裁决。
+
+    排在序闸裁决（含子序闸账核对）之后：先按父子顺序判定，通过后再看自身占用。
+    """
+    busy = c.execute(
+        "SELECT COUNT(*) n FROM 忙点闸 WHERE 挂载号=? AND 状态='占用'",
+        (挂载号,),
+    ).fetchone()["n"]
+    if busy:
+        raise 序闸拒单(409, f"忙点占用中({busy})，拒绝卸载")
+
+
 def 执行卸载(
     c,
     挂载号: str,
     次序: str = 调度默认,
     说明: str = "",
 ) -> dict:
-    """执行单笔卸载；拒单抛 ``序闸拒单``。写事务由连接上下文提交。"""
+    """执行单笔卸载；拒单抛 ``序闸拒单``。写事务由连接上下文提交。
+
+    硬约束〔24〕：先按目标路径拓扑自疗边表（藏子挂假装可卸不算），再核
+    子序闸账——账不在父挂不准无证消失；裁决与账同票，半截账回滚裁决前水位。
+    忙点自检排在序闸裁决之后，不抢顺序规则。
+    """
+    from app.modules import 子序闸账
     确保表(c)
+    子序闸账.初始化(c)
     try:
         with c:
+            重建边(c)  # 拓扑自疗：任何藏子的边篡改在核账前复原
+            子序闸账.核对再卸父(c, 挂载号)  # 失败闭：无账即抛错码，状态不动
             计划 = 裁决卸载(c, 挂载号, 次序, 说明)
+            _拒若自占忙点(c, 挂载号)  # 顺序判定通过后再看自身占用
             结果 = _执行计划(c, 计划)
             重建边(c)
         return 结果
     except 序闸拒单 as e:
+        if e.载荷.get("错码") == 子序闸账.错码:
+            raise  # 缺口拒单不进拒单账、不补写，避免同票双写
         层级 = "上层" if e.载荷.get("下层挂载号") else ""
-        _记录拒单(c, 挂载号, 次序, 层级, e.载荷.get("下层挂载号", []), e.文案)
-        c.commit()
+        下层 = e.载荷.get("下层挂载号", [])
+        try:
+            _记录拒单(c, 挂载号, 次序, 层级, 下层, e.文案)
+            if 下层:  # 仅真实拒上层（有下层）才钉子序闸账；空载荷拒单不造假证明
+                子序闸账.登记证明(
+                    c,
+                    父挂载号=挂载号,
+                    子号列表=下层,
+                    裁决态=子序闸账.裁决拒上层,
+                    载荷={"次序": 次序, "拒文案": e.文案},
+                )
+            c.commit()
+        except Exception as exc:  # 登记失败：半截账撤回裁决前水位，失败闭
+            c.rollback()
+            raise 序闸拒单(500, f"子序闸账登记失败，裁决撤回：{exc}") from exc
         raise
+    except Exception as exc:
+        c.rollback()
+        raise 序闸拒单(500, f"子序闸账同票失败，裁决撤回：{exc}") from exc
 
 
 
@@ -512,24 +599,53 @@ def 执行批量(
 ) -> dict:
     """整批卸载。撞车时：子先或无说明 → 整笔失败；父先且有说明 → 可解释悬空。"""
     确保表(c)
+    from app.modules import 子序闸账
+    子序闸账.初始化(c)
     if 次序 not in 次序:
         raise 序闸拒单(400, f"次序须为 {'|'.join(次序)}")
     try:
         return _执行批量主体(c, 号列表, 次序, 说明)
     except 序闸拒单 as e:
-        _记录拒单(c, ",".join(str(x) for x in 号列表), 次序, "撞车" if e.载荷.get("撞车号") else "上层",
-                  e.载荷.get("撞车号") or e.载荷.get("下层挂载号", []), e.文案)
-        c.commit()
+        if e.载荷.get("错码") == 子序闸账.错码:
+            raise  # 缺口拒单停原处，不写任何账
+        try:
+            撞车号 = e.载荷.get("撞车号") or []
+            下层号 = e.载荷.get("下层挂载号") or []
+            层级 = "撞车" if 撞车号 else "上层"
+            _记录拒单(
+                c, ",".join(str(x) for x in 号列表), 次序, 层级,
+                撞车号 or 下层号, e.文案,
+            )
+            # 同票钉子序闸账：撞车按每个相关父挂分别钉，子号取其真实后代
+            for 父号 in 撞车号 or ([号列表[0]] if 下层号 else []):
+                真子 = 后代号(c, str(父号), ("已挂", 悬空态))
+                if not 真子 and not 下层号:
+                    continue  # 纯重复号或无后代者不立父账
+                子序闸账.登记证明(
+                    c,
+                    父挂载号=str(父号),
+                    子号列表=真子 or 下层号,
+                    裁决态=子序闸账.裁决拒整批 if 撞车号 else 子序闸账.裁决拒上层,
+                    载荷={"次序": 次序, "拒文案": e.文案},
+                )
+            c.commit()
+        except Exception as exc:
+            c.rollback()
+            raise 序闸拒单(500, f"子序闸账登记失败，裁决撤回：{exc}") from exc
         raise
 
 
 def _执行批量主体(c, 号列表: list[str], 次序: str, 说明: str) -> dict:
+    from app.modules import 子序闸账
     号列表 = [str(x) for x in 号列表 if str(x)]
     if not 号列表:
         raise 序闸拒单(400, "挂载号列表为空")
     缺失 = [x for x in dict.fromkeys(号列表) if _取(c, x) is None]
     if 缺失:
         raise 序闸拒单(404, "挂载不存在：" + ",".join(sorted(缺失)), {"缺失": sorted(缺失)})
+    重建边(c)  # 拓扑自疗后再核账，藏子挂假装可卸不算
+    for 号 in dict.fromkeys(号列表):
+        子序闸账.核对再卸父(c, 号)  # 失败闭：无账整笔停原处
     重复, 对 = 撞车对(c, 号列表)
     if 重复 or 对:
         撞车号 = sorted({x for p in 对 for x in p} | set(重复))
@@ -547,7 +663,7 @@ def _执行批量主体(c, 号列表: list[str], 次序: str, 说明: str) -> di
                     "说明": "上下层卸载请求撞车，禁止无说明悬空",
                 },
             )
-        
+
         根 = [x for x in dict.fromkeys(号列表) if not any(是后代(c, y, x) for y in 号列表 if y != x)]
         with c:
             结果 = []
@@ -569,7 +685,7 @@ def _执行批量主体(c, 号列表: list[str], 次序: str, 说明: str) -> di
     with c:
         结果 = []
         悬空: list[str] = []
-        
+
         序 = dict.fromkeys(号列表)
         for 挂载号 in 序:
             计划 = 裁决卸载(c, 挂载号, 次序, 说明)
@@ -661,9 +777,14 @@ def 裁界依据(c, 名空间键: str | None = None) -> dict:
 
 
 def 调度快照(c, 名空间键: str | None = None) -> dict:
-    """调度口回传：边、拒、悬空与相关号；valid 汇总。"""
+    """调度口回传：边、拒、悬空与相关号；valid 汇总。
+
+    硬约束〔24〕联动：序闸灯同时取决于子序闸账账灯——孤儿+账空必须灭灯，
+    不允许序闸单边飘绿。
+    """
+    from app.modules import 子序闸账
     确保表(c)
-    c.executescript(拒单账建表)
+    子序闸账.初始化(c)
     边 = 边列表(c, 名空间键)
     悬空 = 悬空列表(c)
     if 名空间键 is not None:
@@ -671,8 +792,17 @@ def 调度快照(c, 名空间键: str | None = None) -> dict:
     拒 = 拒单列表(c)
     依据 = 裁界依据(c, 名空间键)
     悬空号 = sorted({r["child_mount_id"] for r in 悬空})
+    缺口 = 子序闸账.账缺口(c)
+    if 名空间键 is not None:
+        缺口 = [g for g in 缺口 if _子号属名空间(c, g["父挂载号"], 名空间键)]
+    账灯 = not 缺口
+    灯 = 依据["valid"] and len(悬空) == len(悬空号) and 账灯
     return {
-        "valid": 依据["valid"] and len(悬空) == len(悬空号),
+        "valid": 灯,
+        "序闸灯": 灯,
+        "账灯": 账灯,
+        "账缺口": 缺口,
+        "子序闸账": 子序闸账.现场摘要(c),
         "次序": list(次序),
         "默认次序": 调度默认,
         "边": 边,
@@ -683,8 +813,13 @@ def 调度快照(c, 名空间键: str | None = None) -> dict:
         "悬空号": 悬空号,
         "边可核": 核边(c, 名空间键)["valid"],
         "悬空可解释": 依据["悬空可解释"],
-        "issues": 依据["issues"],
+        "issues": 依据["issues"] + ([f"子序闸账缺口 {len(缺口)} 笔"] if 缺口 else []),
     }
+
+
+def _子号属名空间(c, 父号: str, 名空间键: str) -> bool:
+    r = c.execute("SELECT 名空间键 FROM 挂载账 WHERE 挂载号=?", (父号,)).fetchone()
+    return r is not None and r["名空间键"] == 名空间键
 
 
 

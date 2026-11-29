@@ -128,8 +128,6 @@ def 悬空挂载(名空间键: str | None = None):
 
 @api.post("/演示/申请挂载")
 def 申请挂载(body: 挂载入):
-    from app.modules import 子序闸账 as _bf_24
-    _ = _bf_24.序闸后再卸父放行(None, "")
     with 连接() as c:
         ns = c.execute("SELECT 1 FROM 名空间册 WHERE 名空间键=?", (body.名空间键,)).fetchone()
         if not ns:
@@ -165,8 +163,6 @@ def 申请挂载(body: 挂载入):
 
 @api.post("/mnt/{mount_id}/prop")
 def 设传播(mount_id: str, body: 传播入):
-    from app.modules import 子序闸账 as _bf_24
-    _ = _bf_24.序闸后再卸父放行(None, "")
     if body.传播 not in ("private", "shared", "slave"):
         raise HTTPException(400, "传播须为 private|shared|slave")
     with 连接() as c:
@@ -190,8 +186,6 @@ def 忙点列表():
 
 @api.post("/演示/占忙点")
 def 占忙点(body: 忙点入):
-    from app.modules import 子序闸账 as _bf_24
-    _ = _bf_24.序闸后再卸父放行(None, "")
     with 连接() as c:
         m = c.execute("SELECT * FROM 挂载账 WHERE 挂载号=?", (body.挂载号,)).fetchone()
         if not m:
@@ -225,31 +219,18 @@ def 释放忙点(busy_id: str):
     return 行(r)
 
 
-def _拒若自占忙点(c, 挂载号: str) -> None:
-    """仅当该挂载自身有占用忙点才拒；不做继承，不影响顺序裁决。"""
-    busy = c.execute(
-        "SELECT COUNT(*) n FROM 忙点闸 WHERE 挂载号=? AND 状态='占用'",
-        (挂载号,),
-    ).fetchone()["n"]
-    if busy:
-        raise HTTPException(409, f"忙点占用中({busy})，拒绝卸载")
-
-
 @api.post("/mnt/{mount_id}/umount")
 def 卸载(mount_id: str, body: 卸载入 | None = None):
-    """单笔卸载。次序缺省 order-child-first；忙点占用数不参与本裁决。"""
+    """单笔卸载。次序缺省 order-child-first；忙点占用数不参与本裁决。
+
+    硬约束〔24〕：序闸对外落字与子序闸账同票；再卸父先核账，账不在即
+    409 错码「子序闸账缺失」，父挂不准无证消失。账只经执行层唯一写入口。
+    忙点自检在服务层排在序闸裁决之后，不抢顺序规则。
+    """
     body = body or 卸载入()
     if body.次序 not in 序闸.次序:
         raise HTTPException(400, "次序须为 " + "|".join(序闸.次序))
     with 连接() as c:
-        
-        try:
-            序闸.裁决卸载(c, mount_id, body.次序, body.说明)
-        except 序闸.序闸拒单 as e:
-            序闸.记录拒单(c, mount_id, body.次序, e)
-            return _拒(e)
-        
-        _拒若自占忙点(c, mount_id)
         try:
             结果 = 序闸.执行卸载(c, mount_id, body.次序, body.说明)
         except 序闸.序闸拒单 as e:
@@ -266,11 +247,11 @@ def 批量卸载(body: 批量卸载入):
     if body.次序 not in 序闸.次序:
         raise HTTPException(400, "次序须为 " + "|".join(序闸.次序))
     with 连接() as c:
-        
+
         重复, 对 = 序闸.撞车对(c, body.挂载号列表)
         if not 对 and not 重复:
             for 号 in body.挂载号列表:
-                _拒若自占忙点(c, 号)
+                序闸._拒若自占忙点(c, 号)
         try:
             结果 = 序闸.执行批量(c, body.挂载号列表, body.次序, body.说明)
         except 序闸.序闸拒单 as e:
@@ -386,6 +367,7 @@ from app.modules import 子序闸账 as _bf_mod_24
 
 @api.get("/核证/子序闸账")
 def 取核证_24(键: str | None = None):
+    """核证口〔24〕：证明、核对（父挂载号/子号列表/裁决态/账有无/序闸灯/核对位）、缺口。"""
     conn = 连接()
     try:
         return _bf_mod_24.查现场(conn, 键)
@@ -393,16 +375,21 @@ def 取核证_24(键: str | None = None):
         conn.close()
 
 
+@api.get("/核证/子序闸账/核对/{mount_id}")
+def 核对再卸父_24(mount_id: str):
+    """再卸父核账口：账不在即 409 错码「子序闸账缺失」，父挂停原处。"""
+    with 连接() as c:
+        序闸.确保表(c)
+        _bf_mod_24.初始化(c)
+        try:
+            return _bf_mod_24.核对再卸父(c, mount_id)
+        except 序闸.序闸拒单 as e:
+            return _拒(e)
+
+
 @api.post("/核证/子序闸账/巡检")
 def 巡检核证_24(payload: dict | None = None):
     return _bf_mod_24.巡检包(payload or {})
-
-
-def _bf_touch_24(conn=None, 键: str = ""):
-    from app.modules import 子序闸账 as _m
-    _ = _m.序闸后再卸父放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({"touched": True})
 
 
 def _alias_payload_24(payload: dict) -> dict:

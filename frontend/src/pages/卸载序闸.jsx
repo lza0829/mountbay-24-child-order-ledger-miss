@@ -99,11 +99,38 @@ export default function 卸载序闸() {
 
       {调度 && (
         <div className="牌">
-          <h3>调度口 · {调度.valid ? <span className="ok">valid</span> : <span className="bad">未过</span>}</h3>
+          <h3>
+            调度口 · {调度.valid ? <span className="ok">valid</span> : <span className="bad">未过</span>}
+            {"　"}
+            序闸灯：
+            {调度.序闸灯 ? <span className="ok">绿</span> : <span className="bad">灭</span>}
+            {"　"}
+            账灯：
+            {调度.账灯 ? <span className="ok">齐</span> : <span className="bad">缺口</span>}
+          </h3>
+          {调度.账缺口?.length > 0 && (
+            <>
+              <h4 className="bad">子序闸账缺口（无账不得让父挂静默消失）</h4>
+              <table className="表">
+                <thead><tr><th>父挂载号</th><th>当前子号</th><th>缺口</th><th>错码</th></tr></thead>
+                <tbody>
+                  {调度.账缺口.map((g, i) => (
+                    <tr key={i}>
+                      <td className="path">{g.父挂载号}</td>
+                      <td className="path">{(g.子号列表 || []).join(",")}</td>
+                      <td className="bad">{g.缺口}</td>
+                      <td className="bad">{g.错码}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          )}
           <div className="格网">
             <div className="格"><span className="静">边</span><b>{调度.边数}</b></div>
             <div className="格"><span className="静">悬空</span><b>{调度.悬空数}</b></div>
             <div className="格"><span className="静">拒单</span><b>{调度.拒.length}</b></div>
+            <div className="格"><span className="静">子序闸账</span><b>{调度.子序闸账?.证明数 ?? 0}</b></div>
           </div>
           <h4>边表（父 → 子）</h4>
           <table className="表">
